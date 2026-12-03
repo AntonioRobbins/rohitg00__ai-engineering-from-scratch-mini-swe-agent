@@ -1,0 +1,201 @@
+name: curriculum
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "phases/**"
+      - "scripts/audit_lessons.py"
+      - "scripts/debias_quizzes.py"
+      - "scripts/build_catalog.py"
+      - "scripts/check_readme_counts.py"
+      - "README.md"
+      - "ROADMAP.md"
+      - "glossary/**"
+      - "site/build.js"
+      - ".github/workflows/curriculum.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "phases/**"
+      - "scripts/audit_lessons.py"
+      - "scripts/debias_quizzes.py"
+      - "scripts/build_catalog.py"
+      - "scripts/check_readme_counts.py"
+      - "README.md"
+      - "ROADMAP.md"
+      - "glossary/**"
+      - "site/build.js"
+      - ".github/workflows/curriculum.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Curriculum Audit and Quiz Debias Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Audit curriculum
+        run: python3 scripts/audit_lessons.py
+
+      - name: Check quiz answer distribution
+        run: python3 scripts/debias_quizzes.py --check
+
+  readme-counts-sync:
+    name: Sync README Counts
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Generate course catalog
+        run: python3 scripts/build_catalog.py
+
+      - name: Update README counts
+        run: python3 scripts/check_readme_counts.py --fix
+
+      - name: Commit and push README counts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+          COMMIT_PREFIX: "chore: sync README counts"
+        run: |
+          set -euo pipefail
+
+          if git diff --quiet -- README.md; then
+            echo "README.md is already up to date."
+            exit 0
+          fi
+
+          if [[ "$(git log -1 --pretty=%s)" == "$COMMIT_PREFIX"* ]]; then
+            echo "Latest commit is already an automated README sync; skipping."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "$COMMIT_PREFIX"
+
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${TARGET_BRANCH}"; then
+              echo "Pushed README count updates."
+              exit 0
+            fi
+
+            echo "Push failed on attempt ${attempt}; fetching and rebasing onto origin/${TARGET_BRANCH}."
+            git fetch origin "${TARGET_BRANCH}"
+            if ! git rebase "origin/${TARGET_BRANCH}"; then
+              git rebase --abort || true
+              echo "Rebase failed; leaving the README update unpushed."
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+
+          echo "Push retries exhausted; leaving the README update unpushed."
+
+  site-rebuild:
+    name: Rebuild and Write Back Site Data
+    needs: readme-counts-sync
+    if: github.event_name == 'push' && needs.readme-counts-sync.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+
+      - name: Rebuild site data
+        run: node site/build.js
+
+      - name: Commit and push site data
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+          COMMIT_PREFIX: "chore: rebuild site data"
+        run: |
+          set -euo pipefail
+
+          if git diff --quiet -- site/data.js; then
+            echo "site/data.js is already up to date."
+            exit 0
+          fi
+
+          if [[ "$(git log -1 --pretty=%s)" == "$COMMIT_PREFIX"* ]]; then
+            echo "Latest commit is already an automated site rebuild; skipping."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add site/data.js
+          git commit -m "$COMMIT_PREFIX"
+
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${TARGET_BRANCH}"; then
+              echo "Pushed site data updates."
+              exit 0
+            fi
+
+            echo "Push failed on attempt ${attempt}; fetching and rebasing onto origin/${TARGET_BRANCH}."
+            git fetch origin "${TARGET_BRANCH}"
+            if ! git rebase "origin/${TARGET_BRANCH}"; then
+              git rebase --abort || true
+              echo "Rebase failed; leaving the site data update unpushed."
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+
+          echo "Push retries exhausted; leaving the site data update unpushed."
+
+  readme-counts-drift:
+    name: Warn on README Count Drift
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Generate course catalog
+        run: python3 scripts/build_catalog.py
+
+      - name: Check README counts
+        continue-on-error: true
+        run: python3 scripts/check_readme_counts.py
