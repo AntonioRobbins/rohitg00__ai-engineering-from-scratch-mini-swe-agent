@@ -1,0 +1,87 @@
+name: build-book
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "phases/**"
+      - "book/**"
+      - "scripts/build_book.py"
+  workflow_dispatch:
+  release:
+    types: [published]
+
+jobs:
+  book:
+    name: Build and Publish the Book
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pandoc
+        env:
+          PANDOC_VERSION: "3.1.11"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deb="pandoc-${PANDOC_VERSION}-1-amd64.deb"
+          curl -fsSL -o "$deb" \
+            "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/${deb}"
+
+          # Use the checksum published in the release asset metadata as the
+          # expected digest, and do not install the package unless it matches.
+          expected_sha256="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/jgm/pandoc/releases/tags/${PANDOC_VERSION}" \
+            | jq -r --arg asset "$deb" '.assets[] | select(.name == $asset) | .digest' \
+            | sed -n 's/^sha256://p' | head -n 1)"
+          test -n "$expected_sha256"
+          printf '%s  %s\n' "$expected_sha256" "$deb" | sha256sum -c -
+          sudo dpkg -i "$deb"
+
+      - name: Install Mermaid CLI
+        continue-on-error: true
+        run: npm install -g @mermaid-js/mermaid-cli
+
+      - name: Install PDF dependencies
+        if: github.event_name != 'push'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            texlive-xetex \
+            texlive-fonts-recommended \
+            fonts-dejavu-core \
+            librsvg2-bin
+
+      - name: Build book
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            python3 scripts/build_book.py
+          else
+            python3 scripts/build_book.py --pdf
+          fi
+
+      - name: Upload EPUB
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: book-epub
+          path: dist/book/*.epub
+
+      - name: Upload PDF
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: book-pdf
+          path: dist/book/*.pdf
+
+      - name: Attach books to the GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            dist/book/*.epub dist/book/*.pdf --clobber
